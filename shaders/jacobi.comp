@@ -1,0 +1,223 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, std430) buffer State { float data[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer Display { uint pixels[]; };
+layout(push_constant) uniform Parameters {
+    int pass;
+    int n;
+    int velocity;
+    int pressure;
+    int dye;
+    int width;
+    int height;
+    int bgra;
+    float dt;
+    float mouseX;
+    float mouseY;
+    float forceX;
+    float forceY;
+    int brush;
+    int checkCase;
+} pc;
+
+const float pi = 3.14159265359;
+
+int faceCount() { return pc.n * (pc.n + 1); }
+int cellCount() { return pc.n * pc.n; }
+int velocityOffset(int slot, int component) { return (2 * slot + component) * faceCount(); }
+int pressureOffset(int slot) { return 4 * faceCount() + slot * cellCount(); }
+int divergenceOffset() { return pressureOffset(2); }
+int dyeOffset(int slot) { return divergenceOffset() + (1 + 3 * slot) * cellCount(); }
+int cell(ivec2 ij) { return ij.y * pc.n + ij.x; }
+int face(ivec2 ij, int component) { return ij.y * (pc.n + 1 - component) + ij.x; }
+bool inside(ivec2 ij, ivec2 size) { return all(lessThan(ij, size)); }
+ivec2 faceSize(int component) { return ivec2(pc.n + 1 - component, pc.n + component); }
+bool wall(ivec2 ij, int component) { return ij[component] == 0 || ij[component] == pc.n; }
+vec2 faceOffset(int component) { return component == 0 ? vec2(0, 0.5) : vec2(0.5, 0); }
+
+float sampleField(int offset, ivec2 size, int stride, vec2 ij) {
+    ij = clamp(ij, vec2(0), vec2(size - 1));
+    ivec2 a = ivec2(ij);
+    ivec2 b = min(a + 1, size - 1);
+    vec2 t = ij - vec2(a);
+    float top = mix(data[offset + stride * (a.y * size.x + a.x)],
+                    data[offset + stride * (a.y * size.x + b.x)], t.x);
+    float bottom = mix(data[offset + stride * (b.y * size.x + a.x)],
+                       data[offset + stride * (b.y * size.x + b.x)], t.x);
+    return mix(top, bottom, t.y);
+}
+
+vec2 sampleVelocity(int slot, vec2 position) {
+    vec2 ij = pc.n * position;
+    return vec2(sampleField(velocityOffset(slot, 0), faceSize(0), 1, ij - faceOffset(0)),
+                sampleField(velocityOffset(slot, 1), faceSize(1), 1, ij - faceOffset(1)));
+}
+
+vec2 backtrace(int slot, vec2 position) {
+    vec2 midpoint = clamp(position - 0.5 * pc.dt * sampleVelocity(slot, position), 0, 1);
+    return clamp(position - pc.dt * sampleVelocity(slot, midpoint), 0, 1);
+}
+
+vec3 sampleDye(vec2 position) {
+    vec3 color;
+    for (int c = 0; c < 3; ++c) {
+        color[c] = sampleField(dyeOffset(pc.dye) + c, ivec2(pc.n), 3, pc.n * position - 0.5);
+    }
+    return color;
+}
+
+float gaussian(vec2 position, vec2 center, float radius) {
+    vec2 distance = (position - center) / radius;
+    return exp(-dot(distance, distance));
+}
+
+float stream(ivec2 corner) {
+    if (any(equal(corner, ivec2(0))) || any(equal(corner, ivec2(pc.n)))) {
+        return 0;
+    }
+    vec2 p = vec2(corner) / pc.n;
+    return 0.14 * sin(pi * p.x) * sin(pi * p.y);
+}
+
+float fixturePressure(ivec2 ij) {
+    vec2 p = (vec2(ij) + 0.5) / pc.n;
+    return 0.012 * cos(12 * pi * p.x) * cos(9 * pi * p.y);
+}
+
+void initialize(ivec2 ij) {
+    for (int c = 0; c < 2; ++c) {
+        if (!inside(ij, faceSize(c))) {
+            continue;
+        }
+        float speed = 0;
+        if (!wall(ij, c)) {
+            speed = c == 0 ? stream(ij + ivec2(0, 1)) - stream(ij)
+                           : stream(ij) - stream(ij + ivec2(1, 0));
+            if (pc.checkCase != 0) {
+                ivec2 axis = c == 0 ? ivec2(1, 0) : ivec2(0, 1);
+                speed += fixturePressure(ij) - fixturePressure(ij - axis);
+            }
+            speed *= pc.n;
+        }
+        data[velocityOffset(0, c) + face(ij, c)] = speed;
+    }
+    if (inside(ij, ivec2(pc.n))) {
+        vec2 p = (vec2(ij) + 0.5) / pc.n;
+        vec3 ink = vec3(0.12, 0.90, 0.74) * gaussian(p, vec2(0.34, 0.46), 0.10)
+                 + vec3(0.88, 0.25, 0.50) * gaussian(p, vec2(0.60, 0.37), 0.08)
+                 + vec3(1.00, 0.59, 0.16) * gaussian(p, vec2(0.64, 0.63), 0.08);
+        for (int c = 0; c < 3; ++c) {
+            data[dyeOffset(0) + 3 * cell(ij) + c] = ink[c];
+        }
+    }
+}
+
+void inject(ivec2 ij) {
+    vec2 center = vec2(pc.mouseX, pc.mouseY);
+    vec2 force = vec2(pc.forceX, pc.forceY);
+    for (int c = 0; c < 2; ++c) {
+        if (inside(ij, faceSize(c)) && !wall(ij, c)) {
+            vec2 p = (vec2(ij) + faceOffset(c)) / pc.n;
+            data[velocityOffset(pc.velocity, c) + face(ij, c)] += force[c] * gaussian(p, center, 0.065);
+        }
+    }
+    if (inside(ij, ivec2(pc.n))) {
+        vec2 p = (vec2(ij) + 0.5) / pc.n;
+        float amount = 0.26 * gaussian(p, center, 0.05);
+        vec3 color = pc.brush == 1 ? vec3(0.12, 0.87, 0.83) : vec3(1, 0.41, 0.15);
+        for (int c = 0; c < 3; ++c) {
+            int index = dyeOffset(pc.dye) + 3 * cell(ij) + c;
+            data[index] = mix(data[index], color[c], amount);
+        }
+    }
+}
+
+void advectVelocity(ivec2 ij) {
+    for (int c = 0; c < 2; ++c) {
+        if (!inside(ij, faceSize(c))) {
+            continue;
+        }
+        float speed = 0;
+        if (!wall(ij, c)) {
+            vec2 p = (vec2(ij) + faceOffset(c)) / pc.n;
+            vec2 previous = backtrace(pc.velocity, p);
+            speed = 0.998 * sampleField(velocityOffset(pc.velocity, c), faceSize(c), 1,
+                                       pc.n * previous - faceOffset(c));
+        }
+        data[velocityOffset(1 - pc.velocity, c) + face(ij, c)] = speed;
+    }
+}
+
+void computeDivergence(ivec2 ij) {
+    int u = velocityOffset(pc.velocity, 0) + face(ij, 0);
+    int v = velocityOffset(pc.velocity, 1) + face(ij, 1);
+    data[divergenceOffset() + cell(ij)] = pc.n * (data[u + 1] - data[u] + data[v + pc.n] - data[v]);
+    data[pressureOffset(0) + cell(ij)] = 0;
+}
+
+void jacobi(ivec2 ij) {
+    int p = pressureOffset(pc.pressure) + cell(ij);
+    float sum = 0;
+    int degree = 0;
+    const ivec2 neighbors[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+    for (int i = 0; i < 4; ++i) {
+        ivec2 neighbor = ij + neighbors[i];
+        if (all(greaterThanEqual(neighbor, ivec2(0))) && inside(neighbor, ivec2(pc.n))) {
+            sum += data[pressureOffset(pc.pressure) + cell(neighbor)];
+            ++degree;
+        }
+    }
+    float next = (sum - data[divergenceOffset() + cell(ij)] / float(pc.n * pc.n)) / float(degree);
+    data[pressureOffset(1 - pc.pressure) + cell(ij)] = mix(data[p], next, 2.0 / 3.0);
+}
+
+void subtractGradient(ivec2 ij) {
+    for (int c = 0; c < 2; ++c) {
+        if (!inside(ij, faceSize(c))) {
+            continue;
+        }
+        int index = velocityOffset(pc.velocity, c) + face(ij, c);
+        if (wall(ij, c)) {
+            data[index] = 0;
+        } else {
+            ivec2 axis = c == 0 ? ivec2(1, 0) : ivec2(0, 1);
+            int p = pressureOffset(pc.pressure);
+            data[index] -= pc.n * (data[p + cell(ij)] - data[p + cell(ij - axis)]);
+        }
+    }
+}
+
+void advectDye(ivec2 ij) {
+    vec2 p = (vec2(ij) + 0.5) / pc.n;
+    vec3 color = sampleDye(backtrace(pc.velocity, p));
+    for (int c = 0; c < 3; ++c) {
+        data[dyeOffset(1 - pc.dye) + 3 * cell(ij) + c] = 0.998 * color[c];
+    }
+}
+
+void displayInk(ivec2 ij) {
+    float side = float(min(pc.width, pc.height));
+    vec2 origin = 0.5 * (vec2(pc.width, pc.height) - side);
+    vec2 p = (vec2(ij) + 0.5 - origin) / side;
+    vec3 color = vec3(0.018, 0.025, 0.035);
+    if (all(greaterThanEqual(p, vec2(0))) && all(lessThan(p, vec2(1)))) {
+        float edge = min(min(p.x, p.y), min(1 - p.x, 1 - p.y));
+        color = edge < 1.5 / side ? vec3(0.15, 0.24, 0.30) : vec3(0.04, 0.07, 0.10) + 0.95 * sampleDye(p);
+    }
+    pixels[ij.y * pc.width + ij.x] = packUnorm4x8(vec4(pc.bgra != 0 ? color.bgr : color, 1));
+}
+
+void main() {
+    ivec2 ij = ivec2(gl_GlobalInvocationID.xy);
+    switch (pc.pass) {
+        case 0: initialize(ij); break;
+        case 1: inject(ij); break;
+        case 2: advectVelocity(ij); break;
+        case 3: if (inside(ij, ivec2(pc.n))) computeDivergence(ij); break;
+        case 4: if (inside(ij, ivec2(pc.n))) jacobi(ij); break;
+        case 5: subtractGradient(ij); break;
+        case 6: if (inside(ij, ivec2(pc.n))) advectDye(ij); break;
+        case 7: if (inside(ij, ivec2(pc.width, pc.height))) displayInk(ij); break;
+    }
+}
