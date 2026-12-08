@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vulkan Ink Flow · See the cleanup</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font: 16px/1.4 "Segoe UI", system-ui, sans-serif;
+      color: #f3f7ff;
+      background: #0d1728;
+      --muted: #b9c9dc;
+      --line: #3c5068;
+      --card: #172539;
+      --accent: #9af2db;
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body,h1,h2,p { margin: 0; }
+    main { max-width: 1280px; margin-inline: auto; padding: 16px clamp(16px, 4vw, 52px); }
+    header,.toolbar,.metrics,.legend { display: flex; flex-wrap: wrap; align-items: center; }
+    header { justify-content: space-between; gap: 8px 16px; border-bottom: 1px solid var(--line); padding-bottom: 12px; }
+    .project-name { font-weight: 700; }
+    button,select { color: inherit; font: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 7px; }
+    button { min-height: 42px; padding: 8px 14px; cursor: pointer; font-weight: 650; }
+    button:hover { border-color: var(--accent); }
+    button:focus-visible,select:focus-visible,input:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+    nav { display: flex; flex-wrap: wrap; gap: 6px; }
+    nav button[aria-pressed="true"] { border-color: #92a6bf; background: #263850; }
+    h1 { font-size: clamp(2rem, 4.35vw, 3.25rem); letter-spacing: -.045em; line-height: 1.06; margin-block: 14px 5px; }
+    .subtitle,.settings,.hint,footer,.metric-name { color: var(--muted); }
+    .toolbar { gap: 10px 16px; margin-block: 15px 12px; }
+    .control,.detail-settings { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .detail-settings { gap: 8px 16px; }
+    select { min-height: 42px; padding: 7px 30px 7px 10px; max-width: 100%; }
+    .primary { min-height: 46px; padding-inline: 20px; background: var(--accent); color: #082721; border-color: var(--accent); }
+    .primary:hover { background: #c2ffec; }
+    .primary[aria-expanded="true"] { color: var(--accent); background: var(--card); }
+    #result { font-weight: 700; color: var(--accent); }
+    #context { margin-bottom: 8px; }
+    .maps { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: clamp(8px, 2vw, 20px); }
+    .maps.paired { grid-template-columns: repeat(2, minmax(0,1fr)); }
+    article { min-width: 0; text-align: center; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: clamp(8px, 1.25vw, 14px); }
+    article.after { border-color: #64bdac; }
+    h2 { font-size: clamp(.98rem, 1.75vw, 1.38rem); line-height: 1.2; }
+    .settings { min-height: 1.4em; margin-block: 4px 9px; font-size: .9rem; }
+    .field { position: relative; width: min(100%, clamp(240px, calc(100svh - 455px), 550px)); margin-inline: auto; border: 1px solid #7b8ba0; }
+    canvas { display: block; width: 100%; aspect-ratio: 1; image-rendering: pixelated; }
+    .placeholder { display: grid; place-content: center; aspect-ratio: 1; border-style: dashed; background: #122034; color: var(--muted); padding: 10px; }
+    .band { position: absolute; inset: 3.125%; border: 1px dashed #142034; box-shadow: 0 0 0 1px #fff8; pointer-events: none; }
+    .marker { position: absolute; inset: 0 auto auto 0; width: 1.5625%; height: 1.5625%;
+              outline: 1px solid #1a2532; box-shadow: 0 0 0 2px #fff; pointer-events: none; }
+    .metrics { justify-content: center; gap: 2px 20px; margin-top: 8px; font-variant-numeric: tabular-nums; }
+    .metrics strong { font-size: 1.14em; }
+    .legend { gap: 3px 18px; margin-top: 10px; }
+    .legend-scale { flex: 0 1 300px; }
+    .colors { height: 10px; border-radius: 3px; }
+    .ticks { display: flex; justify-content: space-between; font-size: .85rem; font-variant-numeric: tabular-nums; }
+    .hint,footer,#inspect { font-size: .875rem; }
+    #inspect { min-height: 1.6em; margin-top: 5px; }
+    footer { border-top: 1px solid var(--line); padding-top: 7px; margin-top: 8px; }
+    @media (max-width: 700px) {
+      .maps:not(.paired) { grid-template-columns: 1fr; }
+      .settings { min-height: 2.7em; font-size: .78rem; }
+      .maps.paired { font-size: .85rem; }
+      .metrics { flex-direction: column; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <p class="project-name">Vulkan Ink Flow</p>
+    <nav aria-label="Demo views">
+      <button id="present-tab" type="button" aria-pressed="true">Cleanup demo</button>
+      <button id="detail-tab" type="button" aria-pressed="false">Detailed comparison</button>
+    </nav>
+  </header>
+  <h1 id="title">What changes after cleanup?</h1>
+  <p class="subtitle" id="subtitle">Start with 16,384 Walk-on-Boundary paths. Reveal what 32 Jacobi sweeps change.</p>
+  <div class="toolbar">
+    <label class="control">Test field
+      <select id="fixture">
+        <option value="manufactured">Manufactured field</option>
+        <option value="near-wall">Near-wall force</option>
+      </select>
+    </label>
+    <button class="primary" id="reveal" type="button" aria-controls="maps" aria-expanded="false">Show after cleanup</button>
+    <p id="result" role="status"></p>
+    <div class="detail-settings" id="detail-settings" hidden>
+      <label class="control">View
+        <select id="view">
+          <option value="compare">Compare A, B, and Hybrid</option>
+          <option value="cleanup32">Cleanup · 16,384 paths</option>
+          <option value="cleanup28">Cleanup · 8,192 paths</option>
+        </select>
+      </label>
+      <label class="control">Shared color scale
+        <select id="scale">
+          <option value="detail">Signed asinh</option><option value="linear">Signed linear</option>
+        </select>
+      </label>
+      <label><input type="checkbox" id="band"> Outline wall band</label>
+    </div>
+  </div>
+  <p class="hint" id="context" hidden></p>
+  <div class="maps" id="maps"></div>
+  <div class="legend" aria-label="Shared signed divergence scale">
+    <div class="legend-scale">
+      <div class="colors" id="colors"></div>
+      <div class="ticks"><span id="negative"></span><span>0</span><span id="positive"></span></div>
+    </div>
+    <p class="hint" id="scale-note"></p>
+  </div>
+  <p id="inspect" hidden></p>
+  <footer id="capture"></footer>
+</main>
+<script type="application/json" id="capture-data">__VULKAN_CAPTURE__</script>
+<script>
+  "use strict";
+  const byId = id => document.getElementById(id);
+  const data = JSON.parse(byId("capture-data").textContent);
+  const fixture = byId("fixture");
+  const view = byId("view");
+  const scale = byId("scale");
+  const band = byId("band");
+  const maps = byId("maps");
+  const inspect = byId("inspect");
+  const reveal = byId("reveal");
+  const presentTab = byId("present-tab");
+  const detailTab = byId("detail-tab");
+  const modes = {
+    compare: ["jacobi", "wob", "hybrid32"],
+    cleanup32: ["wob16", "hybrid32"],
+    cleanup28: ["wob8", "hybrid28"],
+  };
+  const compareLabels = ["A · Jacobi", "B · Uniform WOB", "Hybrid · WOB + cleanup"];
+  const pairLabels = ["Before · Uniform WOB", "After · WOB + cleanup"];
+  const rgb = data.palette.map(color => [1, 3, 5].map(i => parseInt(color.slice(i, i + 2), 16)));
+  const format = value => Number(value.toPrecision(4)).toString();
+  let detailed = false;
+  let revealed = false;
+
+  function paint(canvas, field, peak, asinh) {
+    const context = canvas.getContext("2d");
+    const pixels = context.createImageData(data.grid, data.grid);
+    const width = peak * .02;
+    field.cells.forEach((value, index) => {
+      const strength = asinh ? Math.asinh(value / width) / Math.asinh(50) : value / peak;
+      const target = rgb[strength < 0 ? 0 : 2];
+      const amount = Math.abs(strength);
+      for (let c = 0; c < 3; c++) pixels.data[index * 4 + c] = rgb[1][c] + amount * (target[c] - rgb[1][c]);
+      pixels.data[index * 4 + 3] = 255;
+    });
+    context.putImageData(pixels, 0, 0);
+  }
+
+  function makePanel(label, settings, isAfter) {
+    const panel = document.createElement("article");
+    panel.classList.toggle("after", isAfter);
+    panel.innerHTML = "<h2></h2><p class='settings'></p>";
+    panel.querySelector("h2").textContent = label;
+    panel.querySelector(".settings").textContent = settings;
+    maps.append(panel);
+    return panel;
+  }
+
+  function render() {
+    const current = data.fixtures[fixture.value];
+    const mode = detailed ? view.value : "cleanup32";
+    const compare = mode === "compare";
+    const fields = modes[mode].map(key => current.fields[key]);
+    const labels = compare ? compareLabels : pairLabels;
+    const asinh = !detailed || scale.value === "detail";
+    const showBand = !detailed || band.checked;
+    const peak = Math.max(...fields.map(field => field.cells.reduce((max, value) => Math.max(max, Math.abs(value)), 0)));
+    const visibleFields = detailed || revealed ? fields : fields.slice(0, 1);
+    maps.replaceChildren();
+    maps.classList.toggle("paired", !compare);
+    byId("context").textContent = current.name + " · input RMS " + format(current.input_rms);
+    byId("negative").textContent = "−" + format(peak);
+    byId("positive").textContent = "+" + format(peak);
+    byId("scale-note").textContent =
+      (asinh ? "Signed divergence · shared asinh scale. " : "Signed divergence · shared linear scale. ") +
+      "Negative = net inflow, positive = net outflow." + (showBand ? " Dashed line marks the outer two cells." : "");
+    const markers = [];
+    visibleFields.forEach((field, index) => {
+      const article = makePanel(labels[index], field.settings, !compare && index === 1);
+      article.insertAdjacentHTML("beforeend", "<div class='field'><canvas role='img'></canvas>" +
+        "<div class='band' hidden></div><div class='marker' hidden></div></div>" +
+        "<div class='metrics'><span><span class='metric-name'>Grid RMS</span> <strong class='rms'></strong></span>" +
+        "<span><span class='metric-name'>Wall RMS</span> <strong class='wall-rms'></strong></span></div>");
+      const canvas = article.querySelector("canvas");
+      canvas.width = canvas.height = data.grid;
+      canvas.setAttribute("aria-label", labels[index] + ", " + current.name + ", signed divergence map");
+      article.querySelector(".band").hidden = !showBand;
+      article.querySelector(".rms").textContent = format(field.rms);
+      article.querySelector(".wall-rms").textContent = format(field.wall_rms);
+      paint(canvas, field, peak, asinh);
+      if (!detailed) return;
+      markers.push(article.querySelector(".marker"));
+      canvas.addEventListener("pointermove", event => {
+        const rect = canvas.getBoundingClientRect();
+        const x = Math.max(0, Math.min(data.grid - 1, Math.floor((event.clientX - rect.left) / rect.width * data.grid)));
+        const y = Math.max(0, Math.min(data.grid - 1, Math.floor((event.clientY - rect.top) / rect.height * data.grid)));
+        for (const marker of markers) {
+          marker.hidden = false;
+          marker.style.left = x / data.grid * 100 + "%";
+          marker.style.top = y / data.grid * 100 + "%";
+        }
+        inspect.textContent = "Cell (" + x + ", " + y + ") · " + fields.map((item, i) =>
+          labels[i] + " " + format(item.cells[y * data.grid + x])).join(" · ");
+      });
+      canvas.addEventListener("pointerleave", () => markers.forEach(marker => marker.hidden = true));
+    });
+    if (!detailed && !revealed) {
+      const panel = makePanel(pairLabels[1], fields[1].settings, false);
+      const placeholder = document.createElement("p");
+      placeholder.className = "field placeholder";
+      placeholder.textContent = "Ready to reveal";
+      panel.append(placeholder);
+    }
+    inspect.textContent = "Point at a cell to inspect the same location across methods.";
+    reveal.textContent = revealed ? "Reset reveal" : "Show after cleanup";
+    reveal.setAttribute("aria-expanded", revealed);
+    const result = !detailed && revealed
+      ? "Wall RMS ↓ " + ((1 - fields[1].wall_rms / fields[0].wall_rms) * 100).toFixed(1) + "%"
+      : "";
+    if (byId("result").textContent !== result) byId("result").textContent = result;
+  }
+
+  function switchView(showDetails) {
+    detailed = showDetails;
+    revealed = false;
+    presentTab.setAttribute("aria-pressed", !detailed);
+    detailTab.setAttribute("aria-pressed", detailed);
+    byId("title").textContent = detailed ? "Where divergence remains" : "What changes after cleanup?";
+    byId("subtitle").textContent = detailed
+      ? "Compare projections from the same sealed velocity field."
+      : "Start with 16,384 Walk-on-Boundary paths. Reveal what 32 Jacobi sweeps change.";
+    byId("detail-settings").hidden = !detailed;
+    byId("context").hidden = !detailed;
+    inspect.hidden = !detailed;
+    reveal.hidden = detailed;
+    render();
+  }
+
+  byId("colors").style.background = "linear-gradient(90deg," + data.palette.join(",") + ")";
+  byId("capture").textContent = "GPU snapshots · " + data.device + " · sealed " + data.grid + " × " + data.grid +
+    " input · one projection · paired views use the same Sobol draws (seed " + data.seed + ")";
+  presentTab.addEventListener("click", () => switchView(false));
+  detailTab.addEventListener("click", () => switchView(true));
+  reveal.addEventListener("click", () => {
+    revealed = !revealed;
+    render();
+  });
+  fixture.addEventListener("change", () => {
+    revealed = false;
+    render();
+  });
+  for (const control of [view, scale, band]) control.addEventListener("change", render);
+  render();
+</script>
+</body>
+</html>

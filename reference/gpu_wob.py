@@ -15,13 +15,16 @@ from mac import closed_wall_velocity, divergence, project, projection_cases, rms
 ROOT = Path(__file__).resolve().parents[1]
 STAGES = ("Divergence check", "Sample preparation", "Wall volume", "Walk and scatter",
           "Reduce wall bins", "MAC face projection", "Total GPU")
+GUIDED_STAGES = (STAGES[0], "Coarse Jacobi guide", *STAGES[1:3],
+                 "Guided walk and scatter", *STAGES[4:])
 
 
 def layout(grid):
     header = (ROOT / "shaders" / "wob_layout.h").read_text(encoding="utf-8")
     constants = dict(re.findall(r"^#define WOB_(\w+) (\d+)$", header, re.MULTILINE))
-    path_key = "PATHS_64" if grid == 64 else "PATHS"
-    return tuple(int(constants[name]) for name in ("PAIRS", path_key, "DEPTH", "SEGMENTS"))
+    path_key = "PATHS_64" if grid >= 64 else "PATHS"
+    pair_key = "PAIRS_256" if grid == 256 else "PAIRS"
+    return tuple(int(constants[name]) for name in (pair_key, path_key, "DEPTH", "SEGMENTS"))
 
 
 def relative_error(u, v, ref_u, ref_v):
@@ -31,11 +34,29 @@ def relative_error(u, v, ref_u, ref_v):
     return np.hypot(np.linalg.norm(u - ref_u), np.linalg.norm(v - ref_v)) / magnitude
 
 
-def run_gpu(args, input_path, output_path, seed, u, v, n, pairs, paths, depth):
+def boundary_draws(depth, paths, rng, *, antithetic=False):
+    if paths < 1:
+        raise ValueError("At least one boundary path is required")
+    if not antithetic:
+        # Keep the same scrambled sequence across budgets, without submitting
+        # any of the extra draws from the last power-of-two block to the GPU.
+        block = 1 << (paths - 1).bit_length()
+        return wob.sobol(depth + 1, block, rng)[:paths]
+    if paths < 2:
+        raise ValueError("Antithetic sampling requires at least two paths")
+    # A reflected first angle has the same uniform marginal. Sharing the
+    # origin and later coordinates correlates each pair without reweighting it.
+    walks = np.repeat(wob.sobol(depth + 1, paths // 2, rng), 2, axis=0)
+    walks[1::2, 1] = 1 - walks[1::2, 1]
+    return walks
+
+
+def run_gpu(args, input_path, output_path, seed, u, v, n, pairs, paths, depth, *,
+            total_only=False, guide=None, cleanup_sweeps=0, antithetic=False, live_timing=False):
     rng = np.random.default_rng(seed)
     # Match the consumption order of the CPU estimator. The GPU gets raw unit-square draws.
     interior = wob.sobol(2, pairs, rng)
-    walks = wob.sobol(depth + 1, paths, rng)
+    walks = boundary_draws(depth, paths, rng, antithetic=antithetic)
     wall = wob.sobol(2, pairs, rng)
     draws = np.concatenate((interior.ravel(), wall.ravel(), walks.ravel())).astype("<f4")
     np.minimum(draws, np.nextafter(np.float32(1), np.float32(0)), out=draws)
@@ -45,7 +66,18 @@ def run_gpu(args, input_path, output_path, seed, u, v, n, pairs, paths, depth):
         draws.tofile(file)
 
     command = [str(args.executable), "--wob-check", str(input_path), str(output_path),
-               "--wob-grid", str(n), "--wob-warmup", str(args.warmup), "--wob-repeats", str(args.repeats)]
+               "--wob-grid", str(n), "--wob-warmup", str(args.warmup), "--wob-repeats", str(args.repeats),
+               "--wob-paths", str(paths)]
+    if live_timing:
+        command.append("--wob-live-timing")
+    elif total_only:
+        command.append("--wob-total-only")
+    if args.guided:
+        command.extend(("--solver", "wob-guided"))
+    if guide is not None:
+        command.extend(("--wob-guide", *map(str, guide)))
+    if cleanup_sweeps:
+        command.extend(("--wob-cleanup-sweeps", str(cleanup_sweeps)))
     if args.validation:
         command.append("--validation")
     result = subprocess.run(command, capture_output=True, text=True, errors="replace")
@@ -57,12 +89,14 @@ def run_gpu(args, input_path, output_path, seed, u, v, n, pairs, paths, depth):
     with output_path.open("rb") as file:
         out_u = np.fromfile(file, dtype="<f4", count=u.size).reshape(u.shape)
         out_v = np.fromfile(file, dtype="<f4", count=v.size).reshape(v.shape)
-        times = np.fromfile(file, dtype="<f8").reshape(args.repeats, len(STAGES))
+        columns = 1 if total_only or live_timing else len(GUIDED_STAGES if args.guided else STAGES) + bool(cleanup_sweeps)
+        times = np.fromfile(file, dtype="<f8").reshape(args.repeats, columns)
     if not (np.isfinite(out_u).all() and np.isfinite(out_v).all() and np.isfinite(times).all()):
         raise RuntimeError(f"Non-finite GPU output at seed {seed}")
     if np.any(times < 0) or np.any(times[:, -1] <= 0):
         raise RuntimeError(f"Invalid GPU timestamps at seed {seed}")
-    np.testing.assert_allclose(times[:, :-1].sum(axis=1), times[:, -1], rtol=1e-12, atol=1e-12)
+    if not (total_only or live_timing):
+        np.testing.assert_allclose(times[:, :-1].sum(axis=1), times[:, -1], rtol=1e-12, atol=1e-12)
     return device, out_u, out_v, times
 
 
@@ -92,7 +126,9 @@ def check_jacobi(args, input_path, output_path, input_u, input_v, ref_u, ref_v):
 def compare(args):
     pairs, paths, depth, segments = layout(args.grid)
     n = args.grid
-    print(f"{n}x{n} | {pairs} volume pairs per integral | {paths} paths | {depth} hops | {segments} wall segments")
+    method = "Guided walk-on-boundary" if args.guided else "Walk-on-boundary"
+    print(f"{method} | {n}x{n} | {pairs} volume pairs per integral | {paths} paths"
+          f" | {depth} hops | {segments} wall segments")
     print(f"GPU timing: {args.warmup} warmups + {args.repeats} timed runs per case and seed")
     if args.validation:
         print("Vulkan validation enabled")
@@ -118,7 +154,7 @@ def compare(args):
                 elif device_name != device:
                     raise RuntimeError("Vulkan device changed during the comparison")
                 cpu_u, cpu_v = wob.project(raw_u, raw_v, pairs, paths, depth, np.random.default_rng(seed),
-                                           wall_segments=segments)
+                                           wall_segments=segments, guided=args.guided)
                 cpu_error = relative_error(cpu_u, cpu_v, ref_u, ref_v)
                 gpu_error = relative_error(u, v, ref_u, ref_v)
                 paired_error = relative_error(u, v, cpu_u, cpu_v)
@@ -149,7 +185,8 @@ def compare(args):
                 failed = True
             ms = np.concatenate(timings)
             print("  GPU milliseconds (median / p95)")
-            for label, median, p95 in zip(STAGES, np.median(ms, axis=0), np.percentile(ms, 95, axis=0)):
+            stages = GUIDED_STAGES if args.guided else STAGES
+            for label, median, p95 in zip(stages, np.median(ms, axis=0), np.percentile(ms, 95, axis=0)):
                 print(f"    {label:<21} {median:9.5f} / {p95:.5f}")
     return not failed
 
@@ -159,6 +196,7 @@ if __name__ == "__main__":
     parser.add_argument("--executable", type=Path, default=ROOT / "build" / "release" / "ink_flow.exe")
     parser.add_argument("--case", choices=("manufactured", "vortex", "near-wall"))
     parser.add_argument("--grid", type=int, choices=(32, 64), default=32)
+    parser.add_argument("--guided", action="store_true", help="Run Method C on both CPU and Vulkan")
     parser.add_argument("--jacobi-iterations", type=int, help="Also validate Jacobi on the same 64x64 inputs")
     parser.add_argument("--seeds", type=int, nargs="+", default=list(range(10)))
     parser.add_argument("--warmup", type=int, default=5)

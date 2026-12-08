@@ -12,22 +12,28 @@ struct InkBrush {
     int color = 0;
 };
 
-enum class Projection { Jacobi, WalkOnBoundary };
+enum class Projection { Jacobi, WalkOnBoundary, GuidedWalkOnBoundary };
 
 class InkSimulation {
 public:
-    InkSimulation(const VulkanContext& context, unsigned iterations);
+    InkSimulation(const VulkanContext& context, unsigned iterations, unsigned grid = 64);
     ~InkSimulation();
     InkSimulation(const InkSimulation&) = delete;
     InkSimulation& operator=(const InkSimulation&) = delete;
 
-    void initialize(bool enableWob = false);
+    void initialize(bool enableWob = false, VkBuffer projectionSkip = VK_NULL_HANDLE);
+    void initializeWob(unsigned cleanupSweeps = 0);
     void resizeDisplay(VkExtent2D extent, bool bgra);
     void setProjection(Projection value) { solver = value; }
     Projection projection() const { return solver; }
-    void recordFrame(VkCommandBuffer commands, const InkBrush& brush, bool reset, FramePasses* trace);
+    void setJacobiIterations(unsigned count) { iterations = count; }
+    unsigned grid() const { return params.n; }
+    void recordStep(VkCommandBuffer commands, const InkBrush& brush, bool reset, FramePasses* trace);
+    void recordFrame(VkCommandBuffer commands, const InkBrush& brush, bool reset, FramePasses* trace,
+                     bool showDivergence = false);
     VkBuffer displayBuffer() const { return display.buffer; }
-    void captureProjection(const char* path, const char* inputPath = nullptr);
+    void captureProjection(const char* path, const char* inputPath, unsigned warmup, unsigned repeats);
+    VkBuffer recordResidualProjection(VkCommandBuffer commands, VkBuffer velocities);
 
 private:
     struct Buffer {
@@ -37,7 +43,7 @@ private:
 
     struct Parameters {
         int32_t pass = 0;
-        int32_t n = 64;
+        int32_t n = 0;
         int32_t velocity = 0;
         int32_t pressure = 0;
         int32_t dye = 0;

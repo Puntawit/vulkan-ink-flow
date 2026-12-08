@@ -1,8 +1,10 @@
 #version 450
 
 layout(local_size_x = 8, local_size_y = 8) in;
+layout(constant_id = 0) const bool residualCleanup = false;
 layout(set = 0, binding = 0, std430) buffer State { float data[]; };
-layout(set = 0, binding = 1, std430) writeonly buffer Display { uint pixels[]; };
+// For residual cleanup, this binding supplies the WOB divergence-free flag.
+layout(set = 0, binding = 1, std430) buffer Auxiliary { uint pixels[]; };
 layout(push_constant) uniform Parameters {
     int pass;
     int n;
@@ -149,27 +151,40 @@ void advectVelocity(ivec2 ij) {
     }
 }
 
-void computeDivergence(ivec2 ij) {
+float velocityDivergence(ivec2 ij) {
     int u = velocityOffset(pc.velocity, 0) + face(ij, 0);
     int v = velocityOffset(pc.velocity, 1) + face(ij, 1);
-    data[divergenceOffset() + cell(ij)] = pc.n * (data[u + 1] - data[u] + data[v + pc.n] - data[v]);
+    return pc.n * (data[u + 1] - data[u] + data[v + pc.n] - data[v]);
+}
+
+void computeDivergence(ivec2 ij) {
+    data[divergenceOffset() + cell(ij)] = velocityDivergence(ij);
     data[pressureOffset(0) + cell(ij)] = 0;
 }
 
-void jacobi(ivec2 ij) {
-    int p = pressureOffset(pc.pressure) + cell(ij);
+float pressureNeighbors(ivec2 ij, int size, int base, out int degree) {
     float sum = 0;
-    int degree = 0;
+    degree = 0;
     const ivec2 neighbors[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
     for (int i = 0; i < 4; ++i) {
         ivec2 neighbor = ij + neighbors[i];
-        if (all(greaterThanEqual(neighbor, ivec2(0))) && inside(neighbor, ivec2(pc.n))) {
-            sum += data[pressureOffset(pc.pressure) + cell(neighbor)];
+        if (all(greaterThanEqual(neighbor, ivec2(0))) && inside(neighbor, ivec2(size))) {
+            sum += data[base + neighbor.y * size + neighbor.x];
             ++degree;
         }
     }
+    return sum;
+}
+
+void jacobi(ivec2 ij) {
+    int base = pressureOffset(pc.pressure);
+    int p = base + cell(ij);
+    int destination = pressureOffset(1 - pc.pressure) + cell(ij);
+    int degree;
+    float sum = pressureNeighbors(ij, pc.n, base, degree);
     float next = (sum - data[divergenceOffset() + cell(ij)] / float(pc.n * pc.n)) / float(degree);
-    data[pressureOffset(1 - pc.pressure) + cell(ij)] = mix(data[p], next, 2.0 / 3.0);
+    float current = data[p];
+    data[destination] = mix(current, next, 2.0 / 3.0);
 }
 
 void subtractGradient(ivec2 ij) {
@@ -196,19 +211,35 @@ void advectDye(ivec2 ij) {
     }
 }
 
-void displayInk(ivec2 ij) {
+vec3 divergenceColor(vec2 position) {
+    const float limit = 0.5;
+    const float linearWidth = 0.01;
+    const vec3 zero = vec3(0.97, 0.97, 0.95);
+    ivec2 index = min(ivec2(pc.n * position), ivec2(pc.n - 1));
+    float divergence = velocityDivergence(index);
+    float intensity = asinh(min(abs(divergence), limit) / linearWidth) / asinh(limit / linearWidth);
+    const vec3 blue = vec3(0.15, 0.25, 0.62);
+    const vec3 orange = vec3(0.73, 0.22, 0.13);
+    return mix(zero, divergence < 0 ? blue : orange, intensity);
+}
+
+void displayInk(ivec2 ij, bool showDivergence) {
     float side = float(min(pc.width, pc.height));
     vec2 origin = 0.5 * (vec2(pc.width, pc.height) - side);
     vec2 p = (vec2(ij) + 0.5 - origin) / side;
     vec3 color = vec3(0.018, 0.025, 0.035);
     if (all(greaterThanEqual(p, vec2(0))) && all(lessThan(p, vec2(1)))) {
         float edge = min(min(p.x, p.y), min(1 - p.x, 1 - p.y));
-        color = edge < 1.5 / side ? vec3(0.15, 0.24, 0.30) : vec3(0.04, 0.07, 0.10) + 0.95 * sampleDye(p);
+        color = edge < 1.5 / side ? vec3(0.15, 0.24, 0.30) :
+            (showDivergence ? divergenceColor(p) : vec3(0.04, 0.07, 0.10) + 0.95 * sampleDye(p));
     }
     pixels[ij.y * pc.width + ij.x] = packUnorm4x8(vec4(pc.bgra != 0 ? color.bgr : color, 1));
 }
 
 void main() {
+    if (residualCleanup && pixels[0] != 0u) {
+        return;
+    }
     ivec2 ij = ivec2(gl_GlobalInvocationID.xy);
     switch (pc.pass) {
         case 0: initialize(ij); break;
@@ -218,6 +249,7 @@ void main() {
         case 4: if (inside(ij, ivec2(pc.n))) jacobi(ij); break;
         case 5: subtractGradient(ij); break;
         case 6: if (inside(ij, ivec2(pc.n))) advectDye(ij); break;
-        case 7: if (inside(ij, ivec2(pc.width, pc.height))) displayInk(ij); break;
+        case 7: if (!residualCleanup && inside(ij, ivec2(pc.width, pc.height))) displayInk(ij, false); break;
+        case 8: if (!residualCleanup && inside(ij, ivec2(pc.width, pc.height))) displayInk(ij, true); break;
     }
 }

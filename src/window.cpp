@@ -1,16 +1,35 @@
 #include "simulation.hpp"
+#include "compare_display.hpp"
 #include "renderdoc_capture.hpp"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <fstream>
 #include <iomanip>
+#include <initializer_list>
 #include <iostream>
 #include <iterator>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
+
+using SimulationPanes = std::initializer_list<InkSimulation*>;
+
+CompareJacobiSetting jacobiSetting(CompareJacobiPreset preset, unsigned grid, unsigned baseline) {
+    switch (preset) {
+    case CompareJacobiPreset::Manufactured:
+        return {grid == 128 ? 2658u : 10199u, "MANUFACTURED"};
+    case CompareJacobiPreset::NearWall:
+        return {grid == 128 ? 4309u : 3383u, "NEAR-WALL"};
+    case CompareJacobiPreset::Baseline:
+        return {baseline, {}};
+    }
+    return {baseline, {}};
+}
 
 VkSemaphore createSemaphore(VkDevice device) {
     VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
@@ -150,7 +169,7 @@ struct Frame {
     bool pending = false;
     double millisecondsPerTick = 0;
     uint64_t timestampMask = 0;
-    std::vector<double> projectionMs, frameMs;
+    std::vector<double> projectionMs, stepMs, frameMs;
     std::array<std::vector<double>, FramePasses::capacity> passMs;
 
     ~Frame() {
@@ -169,19 +188,27 @@ struct Frame {
         info.flags = VK_FENCE_CREATE_SIGNALED_BIT;
         check(vkCreateFence(context.device, &info, nullptr, &finished), "Create frame fence");
         if (profile) {
-            if (!context.timestampValidBits) {
-                throw std::runtime_error("The selected queue does not support GPU timing");
-            }
-            VkPhysicalDeviceProperties properties{};
-            vkGetPhysicalDeviceProperties(context.gpu, &properties);
-            millisecondsPerTick = properties.limits.timestampPeriod * 1e-6;
-            timestampMask = context.timestampValidBits == 64 ? UINT64_MAX :
-                (uint64_t{1} << context.timestampValidBits) - 1;
-            VkQueryPoolCreateInfo query{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-            query.queryType = VK_QUERY_TYPE_TIMESTAMP;
-            query.queryCount = FramePasses::capacity;
-            check(vkCreateQueryPool(context.device, &query, nullptr, &trace.pool), "Create frame timestamps");
+            initializeTimings(FramePasses::capacity);
         }
+    }
+
+    void initializeTimings(uint32_t queryCount) {
+        if (!context.timestampValidBits) {
+            throw std::runtime_error("The selected queue does not support GPU timing");
+        }
+        VkPhysicalDeviceProperties properties{};
+        vkGetPhysicalDeviceProperties(context.gpu, &properties);
+        millisecondsPerTick = properties.limits.timestampPeriod * 1e-6;
+        timestampMask = context.timestampValidBits == 64 ? UINT64_MAX :
+            (uint64_t{1} << context.timestampValidBits) - 1;
+        VkQueryPoolCreateInfo query{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        query.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        query.queryCount = queryCount;
+        check(vkCreateQueryPool(context.device, &query, nullptr, &trace.pool), "Create profile timestamps");
+    }
+
+    double duration(uint64_t begin, uint64_t end) const {
+        return ((end - begin) & timestampMask) * millisecondsPerTick;
     }
 
     void collect() {
@@ -191,20 +218,19 @@ struct Frame {
         std::array<uint64_t, FramePasses::capacity> ticks{};
         check(vkGetQueryPoolResults(context.device, trace.pool, 0, trace.count, sizeof(ticks), ticks.data(),
             sizeof(uint64_t), VK_QUERY_RESULT_64_BIT), "Read frame timestamps");
-        const auto duration = [&](uint32_t from, uint32_t to) {
-            return ((ticks[to] - ticks[from]) & timestampMask) * millisecondsPerTick;
-        };
-        projectionMs.push_back(duration(trace.projectionBegin, trace.projectionEnd));
-        frameMs.push_back(duration(0, trace.count - 1));
+        projectionMs.push_back(duration(ticks[trace.projectionBegin], ticks[trace.projectionEnd]));
+        stepMs.push_back(duration(ticks[trace.stepBegin], ticks[trace.stepEnd]));
+        frameMs.push_back(duration(ticks[0], ticks[trace.count - 1]));
         for (uint32_t i = 1; i < trace.count; ++i) {
-            passMs[i].push_back(duration(i - 1, i));
+            passMs[i].push_back(duration(ticks[i - 1], ticks[i]));
         }
         pending = false;
     }
 };
 
 void recordFrame(const VulkanContext& context, VkCommandBuffer commands, VkImage image, VkExtent2D extent,
-                 InkSimulation& simulation, const InkBrush& brush, bool reset, FramePasses* trace) {
+                 SimulationPanes simulations, const InkBrush& brush, bool reset, FramePasses* trace,
+                 const CompareDisplay* comparison, bool showDivergence) {
     check(vkResetCommandBuffer(commands, 0), "Reset frame commands");
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -212,7 +238,9 @@ void recordFrame(const VulkanContext& context, VkCommandBuffer commands, VkImage
     if (trace) {
         trace->begin(commands);
     }
-    simulation.recordFrame(commands, brush, reset, trace);
+    for (auto* simulation : simulations) {
+        simulation->recordFrame(commands, brush, reset, trace, showDivergence);
+    }
 
     {
         GpuPass pass(context, commands, "Copy to swapchain", trace);
@@ -235,7 +263,22 @@ void recordFrame(const VulkanContext& context, VkCommandBuffer commands, VkImage
         VkBufferImageCopy copy{};
         copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         copy.imageExtent = {extent.width, extent.height, 1};
-        vkCmdCopyBufferToImage(commands, simulation.displayBuffer(), image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        if (comparison) {
+            vkCmdCopyBufferToImage(commands, comparison->backdrop(), image, layout.newLayout, 1, &copy);
+            // The pane writes overwrite rectangles of the backdrop.
+            layout.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            layout.oldLayout = layout.newLayout;
+            vkCmdPipelineBarrier2(commands, &dependency);
+            for (size_t i = 0; i < simulations.size(); ++i) {
+                const auto& pane = comparison->panes()[i];
+                copy.imageOffset = {pane.offset.x, pane.offset.y, 0};
+                copy.imageExtent = {pane.extent.width, pane.extent.height, 1};
+                vkCmdCopyBufferToImage(commands, simulations.begin()[i]->displayBuffer(), image,
+                    layout.newLayout, 1, &copy);
+            }
+        } else {
+            vkCmdCopyBufferToImage(commands, (*simulations.begin())->displayBuffer(), image, layout.newLayout, 1, &copy);
+        }
 
         layout.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
         layout.dstStageMask = VK_PIPELINE_STAGE_2_NONE;
@@ -248,7 +291,8 @@ void recordFrame(const VulkanContext& context, VkCommandBuffer commands, VkImage
 }
 
 VkResult presentFrame(Frame& frame, const Swapchain& swapchain,
-                      InkSimulation& simulation, const InkBrush& brush, bool reset, bool measure) {
+                      SimulationPanes simulations, const InkBrush& brush, bool reset, bool measure,
+                      const CompareDisplay* comparison, bool showDivergence) {
     const auto& context = frame.context;
     check(vkWaitForFences(context.device, 1, &frame.finished, VK_TRUE, UINT64_MAX), "Wait for frame");
     frame.collect();
@@ -262,8 +306,8 @@ VkResult presentFrame(Frame& frame, const Swapchain& swapchain,
         check(acquire, "Acquire swapchain image");
     }
 
-    recordFrame(context, frame.commands, swapchain.images[imageIndex], swapchain.extent, simulation, brush, reset,
-        measure ? &frame.trace : nullptr);
+    recordFrame(context, frame.commands, swapchain.images[imageIndex], swapchain.extent, simulations, brush, reset,
+        measure ? &frame.trace : nullptr, comparison, showDivergence);
     check(vkResetFences(context.device, 1, &frame.finished), "Reset frame fence");
     VkCommandBufferSubmitInfo commands{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
     commands.commandBuffer = frame.commands;
@@ -293,14 +337,21 @@ VkResult presentFrame(Frame& frame, const Swapchain& swapchain,
     return result == VK_SUCCESS ? acquire : result;
 }
 
-InkBrush readBrush(GLFWwindow* window, VkExtent2D extent, const InkBrush& previous) {
+struct PointerBrush {
     InkBrush brush;
+    int pane = -1;
+};
+
+PointerBrush readBrush(GLFWwindow* window, VkExtent2D extent, const PointerBrush& previous,
+                       const CompareDisplay* comparison) {
+    PointerBrush input;
+    auto& brush = input.brush;
     if (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS) {
         brush.color = 1;
     } else if (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS) {
         brush.color = 2;
     } else {
-        return brush;
+        return {};
     }
     int width = 0, height = 0;
     glfwGetWindowSize(window, &width, &height);
@@ -309,17 +360,46 @@ InkBrush readBrush(GLFWwindow* window, VkExtent2D extent, const InkBrush& previo
     }
     double x = 0, y = 0;
     glfwGetCursorPos(window, &x, &y);
-    const double side = std::min(extent.width, extent.height);
-    brush.x = (x * extent.width / width - (extent.width - side) * 0.5) / side;
-    brush.y = (y * extent.height / height - (extent.height - side) * 0.5) / side;
+    x *= double(extent.width) / width;
+    y *= double(extent.height) / height;
+    if (comparison) {
+        const auto& panes = comparison->panes();
+        for (size_t i = 0; i < panes.size(); ++i) {
+            const auto& pane = panes[i];
+            const double u = (x - pane.offset.x) / pane.extent.width;
+            const double v = (y - pane.offset.y) / pane.extent.height;
+            if (u >= 0 && u < 1 && v >= 0 && v < 1) {
+                brush.x = u;
+                brush.y = v;
+                input.pane = static_cast<int>(i);
+                break;
+            }
+        }
+        if (input.pane == -1) {
+            return {};
+        }
+    } else {
+        const double side = std::min(extent.width, extent.height);
+        brush.x = (x - (extent.width - side) * 0.5) / side;
+        brush.y = (y - (extent.height - side) * 0.5) / side;
+        input.pane = 0;
+    }
     if (brush.x < 0 || brush.x >= 1 || brush.y < 0 || brush.y >= 1) {
         return {};
     }
-    if (brush.color == previous.color) {
-        brush.forceX = std::clamp(10 * (brush.x - previous.x), -0.4f, 0.4f);
-        brush.forceY = std::clamp(10 * (brush.y - previous.y), -0.4f, 0.4f);
+    if (input.pane == previous.pane && brush.color == previous.brush.color) {
+        brush.forceX = std::clamp(10 * (brush.x - previous.brush.x), -0.4f, 0.4f);
+        brush.forceY = std::clamp(10 * (brush.y - previous.brush.y), -0.4f, 0.4f);
     }
-    return brush;
+    return input;
+}
+
+constexpr unsigned wallPresetSteps = 120;
+
+InkBrush wallBrush(unsigned step) {
+    const float section = float(step) / (wallPresetSteps - 1);
+    return {0.045f + 0.035f * std::sin(3.14159265f * section), 0.15f + 0.7f * section,
+        -0.24f, 0.16f, step < wallPresetSteps / 2 ? 1 : 2};
 }
 
 InkBrush profileBrush(unsigned frame) {
@@ -329,12 +409,20 @@ InkBrush profileBrush(unsigned frame) {
 }
 
 void showSolver(GLFWwindow* window, Projection solver) {
-    glfwSetWindowTitle(window, solver == Projection::Jacobi
-        ? "Vulkan Ink Flow | Jacobi active | [2] Walk-on-boundary"
-        : "Vulkan Ink Flow | Walk-on-boundary active | [1] Jacobi");
+    switch (solver) {
+    case Projection::Jacobi:
+        glfwSetWindowTitle(window, "Vulkan Ink Flow | Jacobi active | [2] WoB [3] Guided WoB");
+        break;
+    case Projection::WalkOnBoundary:
+        glfwSetWindowTitle(window, "Vulkan Ink Flow | Walk-on-boundary active | [1] Jacobi [3] Guided WoB");
+        break;
+    case Projection::GuidedWalkOnBoundary:
+        glfwSetWindowTitle(window, "Vulkan Ink Flow | Guided walk-on-boundary active | [1] Jacobi [2] WoB");
+        break;
+    }
 }
 
-void printTimes(const char* label, std::vector<double>& samples) {
+void printTimes(const char* label, std::vector<double>& samples, const char* scope = "GPU") {
     if (samples.empty()) {
         return;
     }
@@ -342,25 +430,126 @@ void printTimes(const char* label, std::vector<double>& samples) {
     const size_t middle = samples.size() / 2;
     const double median = (samples[middle] + samples[(samples.size() - 1) / 2]) * 0.5;
     const size_t p95 = (95 * samples.size() + 99) / 100 - 1;
-    std::cout << std::fixed << std::setprecision(5) << label << " GPU median / p95 "
+    std::cout << std::fixed << std::setprecision(5) << label << ' ' << scope << " median / p95 "
               << median << " / " << samples[p95] << " ms\n";
 }
 
 } // namespace
 
-void runWindow(const VulkanContext& context, GLFWwindow* window, unsigned frameLimit, InkSimulation& simulation,
-               bool profile, bool captureD2) {
+void runStepProfile(const VulkanContext& context, unsigned stepLimit, InkSimulation& simulation, const char* samplesPath) {
+    constexpr uint32_t warmups = 30;
+    const uint32_t measured = stepLimit - warmups;
+    Frame batch{context};
+    batch.commands = context.allocateCommandBuffer();
+    batch.initializeTimings(measured * FramePasses::capacity);
+    std::vector<FramePasses> traces(measured);
+
+    const auto record = [&](uint32_t beginStep, uint32_t endStep, bool measure) {
+        const VkCommandBuffer commands = batch.commands;
+        check(vkResetCommandBuffer(commands, 0), "Reset step batch");
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        check(vkBeginCommandBuffer(commands, &begin), "Begin step batch");
+        for (uint32_t step = beginStep; step < endStep; ++step) {
+            FramePasses* trace = nullptr;
+            if (measure) {
+                const uint32_t index = step - warmups;
+                trace = &traces[index];
+                trace->pool = batch.trace.pool;
+                trace->begin(commands, index * FramePasses::capacity);
+            }
+            simulation.recordStep(commands, profileBrush(step), false, trace);
+        }
+        check(vkEndCommandBuffer(commands), "End step batch");
+    };
+    const auto submit = [&] {
+        VkCommandBufferSubmitInfo command{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+        command.commandBuffer = batch.commands;
+        VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+        submit.commandBufferInfoCount = 1;
+        submit.pCommandBufferInfos = &command;
+        const auto start = std::chrono::steady_clock::now();
+        check(vkQueueSubmit2(context.queue, 1, &submit, VK_NULL_HANDLE), "Submit step batch");
+        check(vkQueueWaitIdle(context.queue), "Wait for step batch");
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    };
+    record(0, warmups, false);
+    submit();
+    record(warmups, stepLimit, true);
+    const double elapsed = submit();
+
+    std::ofstream csv;
+    if (samplesPath) {
+        csv.open(samplesPath);
+        csv << std::setprecision(12) << "step,projection_ms,simulation_step_ms\n";
+    }
+    for (uint32_t index = 0; index < measured; ++index) {
+        const auto& trace = traces[index];
+        std::array<uint64_t, FramePasses::capacity> ticks{};
+        check(vkGetQueryPoolResults(context.device, trace.pool, trace.queryStart, trace.count, sizeof(ticks),
+            ticks.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT), "Read step timestamps");
+        const double projection = batch.duration(ticks[trace.projectionBegin], ticks[trace.projectionEnd]);
+        const double step = batch.duration(ticks[trace.stepBegin], ticks[trace.stepEnd]);
+        if (projection <= 0 || step < projection) {
+            throw std::runtime_error("Invalid simulation step timestamps");
+        }
+        batch.projectionMs.push_back(projection);
+        batch.stepMs.push_back(step);
+        if (samplesPath) {
+            csv << index + warmups << ',' << projection << ',' << step << '\n';
+        }
+    }
+    if (samplesPath) {
+        csv.close();
+        if (!csv) {
+            throw std::runtime_error("Could not write step timing CSV");
+        }
+    }
+    std::cout << "Profiled " << measured << " simulation steps after " << warmups << " warmups\n";
+    printTimes("Projection", batch.projectionMs);
+    printTimes("Simulation step", batch.stepMs);
+    std::cout << "Host submit-to-completion " << elapsed << " ms per batch / "
+              << elapsed / measured << " ms per step\n";
+}
+
+void runWindow(const VulkanContext& context, GLFWwindow* window, unsigned frameLimit, SimulationPanes simulations,
+               unsigned jacobiIterations, bool profile, bool captureD2, CompareJacobiPreset comparePreset) {
     Frame frame{context};
     frame.initialize(profile);
     RenderDocCapture capture;
+    auto& simulation = **simulations.begin();
+    const bool comparing = simulations.size() > 1;
     const auto captureSolver = simulation.projection();
     if (captureD2) {
         capture.attach();
         simulation.setProjection(Projection::Jacobi);
     }
     const bool scripted = profile || captureD2;
-    showSolver(window, simulation.projection());
+    bool showDivergence = false;
+    bool divergenceDown = false;
+    bool presetDown = false;
+    bool comparisonReset = false;
+    unsigned wallStep = wallPresetSteps;
+    auto jacobi = jacobiSetting(comparePreset, simulation.grid(), jacobiIterations);
+    std::string comparisonTitle;
+    const auto showComparisonTitle = [&] {
+        const std::string label = jacobi.fixture.empty() ? "baseline" : "B cap: " + std::string(jacobi.fixture);
+        const std::string title = comparisonTitle + " | Jacobi " + std::to_string(jacobi.iterations) +
+            " [" + label + "]" + (showDivergence ? " | Signed divergence" : " | Ink");
+        glfwSetWindowTitle(window, title.c_str());
+    };
+    if (comparing) {
+        const std::string dimension = std::to_string(simulation.grid());
+        comparisonTitle = "Vulkan Ink Flow | Live comparison " + dimension + "x" + dimension;
+        simulation.setJacobiIterations(jacobi.iterations);
+        glfwSetInputMode(window, GLFW_STICKY_KEYS, GLFW_TRUE);
+        showComparisonTitle();
+    } else {
+        showSolver(window, simulation.projection());
+    }
     unsigned presented = 0;
+    std::array<std::vector<double>, 3> compareIntervals;
+    auto lastPresent = std::chrono::steady_clock::now();
     while (!glfwWindowShouldClose(window) && (!frameLimit || presented < frameLimit)) {
         int width = 0;
         int height = 0;
@@ -370,10 +559,20 @@ void runWindow(const VulkanContext& context, GLFWwindow* window, unsigned frameL
             continue;
         }
 
+        CompareDisplay backdrop(context); // The swapchain waits before the backdrop is released.
         Swapchain swapchain{context.device};
         swapchain.create(context, width, height, scripted);
-        simulation.resizeDisplay(swapchain.extent, swapchain.bgra);
-        InkBrush previous;
+        const CompareDisplay* comparison = comparing ? &backdrop : nullptr;
+        if (comparing) {
+            backdrop.initialize(swapchain.extent, swapchain.bgra, simulation.grid());
+            backdrop.drawLabels(jacobi);
+            for (size_t i = 0; i < simulations.size(); ++i) {
+                simulations.begin()[i]->resizeDisplay(backdrop.panes()[i].extent, swapchain.bgra);
+            }
+        } else {
+            simulation.resizeDisplay(swapchain.extent, swapchain.bgra);
+        }
+        PointerBrush previous;
         bool resetDown = false;
         while (!glfwWindowShouldClose(window) && (!frameLimit || presented < frameLimit)) {
             glfwPollEvents();
@@ -381,12 +580,50 @@ void runWindow(const VulkanContext& context, GLFWwindow* window, unsigned frameL
                 glfwSetWindowShouldClose(window, GLFW_TRUE);
                 break;
             }
-            if (!scripted) {
+            if (comparing) {
+                bool changed = false;
+                if (simulation.grid() > 64) {
+                    const bool baselineKey = glfwGetKey(window, GLFW_KEY_1) == GLFW_PRESS;
+                    const bool manufacturedKey = glfwGetKey(window, GLFW_KEY_2) == GLFW_PRESS;
+                    const bool nearWallKey = glfwGetKey(window, GLFW_KEY_3) == GLFW_PRESS;
+                    auto requested = comparePreset;
+                    if (baselineKey) {
+                        requested = CompareJacobiPreset::Baseline;
+                    } else if (manufacturedKey) {
+                        requested = CompareJacobiPreset::Manufactured;
+                    } else if (nearWallKey) {
+                        requested = CompareJacobiPreset::NearWall;
+                    }
+                    if (requested != comparePreset) {
+                        comparePreset = requested;
+                        jacobi = jacobiSetting(comparePreset, simulation.grid(), jacobiIterations);
+                        simulation.setJacobiIterations(jacobi.iterations);
+                        // The previous frame may still be copying the host-visible labels.
+                        check(vkWaitForFences(context.device, 1, &frame.finished, VK_TRUE, UINT64_MAX),
+                              "Wait before updating comparison labels");
+                        backdrop.drawLabels(jacobi);
+                        comparisonReset = true;
+                        wallStep = wallPresetSteps;
+                        changed = true;
+                    }
+                }
+                const bool toggle = glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS;
+                if (toggle && !divergenceDown) {
+                    showDivergence = !showDivergence;
+                    changed = true;
+                }
+                if (changed) {
+                    showComparisonTitle();
+                }
+                divergenceDown = toggle;
+            } else if (!scripted) {
                 auto solver = simulation.projection();
                 if (glfwGetKey(window, GLFW_KEY_1) == GLFW_PRESS) {
                     solver = Projection::Jacobi;
                 } else if (glfwGetKey(window, GLFW_KEY_2) == GLFW_PRESS) {
                     solver = Projection::WalkOnBoundary;
+                } else if (glfwGetKey(window, GLFW_KEY_3) == GLFW_PRESS) {
+                    solver = Projection::GuidedWalkOnBoundary;
                 }
                 if (solver != simulation.projection()) {
                     simulation.setProjection(solver);
@@ -400,10 +637,25 @@ void runWindow(const VulkanContext& context, GLFWwindow* window, unsigned frameL
                 showSolver(window, captureSolver);
                 capture.begin();
             }
-            const auto brush = scripted ? profileBrush(presented) : readBrush(window, swapchain.extent, previous);
+            const auto pointer = scripted || comparisonReset ? PointerBrush{} :
+                readBrush(window, swapchain.extent, previous, comparison);
+            auto brush = scripted ? profileBrush(presented) : pointer.brush;
             const bool reset = !scripted && glfwGetKey(window, GLFW_KEY_R) == GLFW_PRESS;
-            const VkResult result = presentFrame(frame, swapchain, simulation, brush, reset && !resetDown,
-                profile && presented >= 30);
+            const bool preset = comparing && glfwGetKey(window, GLFW_KEY_P) == GLFW_PRESS;
+            const bool startPreset = preset && !presetDown;
+            const bool resetFrame = (reset && !resetDown) || startPreset || comparisonReset;
+            unsigned nextWallStep = wallStep;
+            if (startPreset) {
+                nextWallStep = 0;
+            } else if (reset || brush.color) {
+                nextWallStep = wallPresetSteps;
+            }
+            const bool presetBrush = nextWallStep < wallPresetSteps;
+            if (presetBrush) {
+                brush = wallBrush(nextWallStep++);
+            }
+            const VkResult result = presentFrame(frame, swapchain, simulations, brush, resetFrame,
+                profile && presented >= 30, comparison, showDivergence);
             if (captureNow) {
                 if (result != VK_SUBOPTIMAL_KHR) {
                     check(result, "Present D2 capture frame");
@@ -417,13 +669,24 @@ void runWindow(const VulkanContext& context, GLFWwindow* window, unsigned frameL
                 continue;
             }
             resetDown = reset;
-            previous = brush;
+            presetDown = preset;
+            comparisonReset = false;
+            wallStep = nextWallStep;
+            previous = comparing && resetFrame ? PointerBrush{} : pointer;
             if (result == VK_SUBOPTIMAL_KHR) {
                 ++presented;
                 break;
             }
             check(result, "Present frame");
             ++presented;
+            if (comparing && frameLimit) {
+                const auto now = std::chrono::steady_clock::now();
+                if (presented > 30 && presetBrush && wallStep > 1) {
+                    compareIntervals[static_cast<size_t>(comparePreset)].push_back(
+                        std::chrono::duration<double, std::milli>(now - lastPresent).count());
+                }
+                lastPresent = now;
+            }
         }
     }
     if (captureD2 && presented != frameLimit) {
@@ -436,9 +699,19 @@ void runWindow(const VulkanContext& context, GLFWwindow* window, unsigned frameL
         }
         std::cout << "Profiled " << frame.frameMs.size() << " frames after 30 warmups\n";
         printTimes("Projection", frame.projectionMs);
+        printTimes("Simulation step", frame.stepMs);
         printTimes("Whole frame", frame.frameMs);
         for (uint32_t i = 1; i < frame.trace.count; ++i) {
             printTimes(frame.trace.labels[i], frame.passMs[i]);
+        }
+    }
+    for (size_t i = 0; i < compareIntervals.size(); ++i) {
+        auto& intervals = compareIntervals[i];
+        if (!intervals.empty()) {
+            const auto setting = jacobiSetting(static_cast<CompareJacobiPreset>(i), simulation.grid(), jacobiIterations);
+            std::cout << "Measured " << intervals.size() << " near-wall preset frame intervals"
+                      << " with Jacobi " << setting.iterations << '\n';
+            printTimes("Three-pane frame interval", intervals, "wall-clock");
         }
     }
     std::cout << "Presented " << presented << " frames" << std::endl;

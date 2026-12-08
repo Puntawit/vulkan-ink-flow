@@ -138,7 +138,11 @@ if __name__ == "__main__":
                         metavar="SEED", help="Two or more distinct nonnegative seeds")
     parser.add_argument("--case", choices=("manufactured", "vortex", "near-wall"),
                         help="Run only this fixture")
-    parser.add_argument("--walk-on-boundary", action="store_true", help="Run the paper-based continuum estimator")
+    estimator_choice = parser.add_mutually_exclusive_group()
+    estimator_choice.add_argument("--walk-on-boundary", action="store_true",
+                                  help="Run the paper-based continuum estimator")
+    estimator_choice.add_argument("--guided-walk-on-boundary", action="store_true",
+                                  help="Run Method C with a coarse Jacobi guide for the first boundary hop")
     parser.add_argument("--volume-pairs", type=int, default=1024, help="Paired volume samples for walk-on-boundary")
     parser.add_argument("--wall-volume-pairs", type=int,
                         help="Paired volume samples at boundary path origins (defaults to --volume-pairs)")
@@ -155,7 +159,7 @@ if __name__ == "__main__":
         parser.error("--seeds requires two or more distinct nonnegative seeds")
     if args.max_relative_error is not None and not (0 < args.max_relative_error <= 1):
         parser.error("--max-relative-error must be in (0, 1]")
-    if args.walk_on_boundary:
+    if args.walk_on_boundary or args.guided_walk_on_boundary:
         wall_pairs = args.volume_pairs if args.wall_volume_pairs is None else args.wall_volume_pairs
         if any(count < 1 or count & (count - 1) for count in (args.volume_pairs, wall_pairs, args.paths)):
             parser.error("Walk-on-boundary sample counts must be powers of two")
@@ -163,13 +167,14 @@ if __name__ == "__main__":
             parser.error("--depth must be positive")
         if args.wall_segments is not None and args.wall_segments < 1:
             parser.error("--wall-segments must be positive")
-        label = (f"walk-on-boundary, {args.volume_pairs} interior volume pairs, {wall_pairs} wall volume pairs,"
+        method = "guided walk-on-boundary" if args.guided_walk_on_boundary else "walk-on-boundary"
+        label = (f"{method}, {args.volume_pairs} interior volume pairs, {wall_pairs} wall volume pairs,"
                  f" {args.paths} paths, depth {args.depth}")
         if args.wall_segments is not None:
             label += f", {args.wall_segments} segments per wall"
         estimate = partial(walk_on_boundary.project, volume_pairs=args.volume_pairs,
                            paths=args.paths, depth=args.depth, wall_volume_pairs=wall_pairs,
-                           wall_segments=args.wall_segments)
+                           wall_segments=args.wall_segments, guided=args.guided_walk_on_boundary)
         configurations = [(label, estimate)]
     else:
         estimator = ClosedBoxProjection(GRID_SIZE)

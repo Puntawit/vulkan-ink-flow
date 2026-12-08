@@ -31,7 +31,7 @@ endforeach()
 add_custom_target(ink_flow_shaders DEPENDS ${shader_outputs})
 
 add_executable(ink_flow src/main.cpp src/vulkan_context.cpp src/compute_smoke.cpp src/window.cpp
-    src/simulation.cpp src/wob_benchmark.cpp)
+    src/simulation.cpp src/wob_benchmark.cpp src/compare_display.cpp)
 target_compile_features(ink_flow PRIVATE cxx_std_17)
 target_compile_definitions(ink_flow PRIVATE INK_FLOW_SHADER_DIR="${CMAKE_CURRENT_BINARY_DIR}/shaders")
 target_link_libraries(ink_flow PRIVATE glfw Vulkan::Vulkan)

@@ -11,16 +11,20 @@ struct FramePasses {
     uint32_t count = 0;
     uint32_t projectionBegin = 0;
     uint32_t projectionEnd = 0;
+    uint32_t stepBegin = 0;
+    uint32_t stepEnd = 0;
+    uint32_t queryStart = 0;
 
-    void begin(VkCommandBuffer commands) {
+    void begin(VkCommandBuffer commands, uint32_t start = 0) {
         count = 1;
-        vkCmdResetQueryPool(commands, pool, 0, capacity);
-        vkCmdWriteTimestamp2(commands, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, 0);
+        queryStart = start;
+        vkCmdResetQueryPool(commands, pool, start, capacity);
+        vkCmdWriteTimestamp2(commands, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, start);
     }
 
     void stamp(VkCommandBuffer commands, const char* label) {
         labels[count] = label;
-        vkCmdWriteTimestamp2(commands, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, count++);
+        vkCmdWriteTimestamp2(commands, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, queryStart + count++);
     }
 };
 

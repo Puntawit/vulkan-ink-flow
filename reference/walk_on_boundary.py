@@ -3,7 +3,12 @@
 import numpy as np
 from scipy.stats import qmc
 
-from mac import closed_wall_velocity, divergence
+from mac import closed_wall_velocity, divergence, gradient
+
+GUIDE_GRID_SIZE = 16
+GUIDE_ITERATIONS = 16
+GUIDE_ANGLE_BINS = 8
+GUIDE_UNIFORM_FRACTION = 0.5
 
 
 def velocity(u, v, points):
@@ -84,6 +89,63 @@ def next_wall(point, normal, uniform):
     return hit, hit_normal
 
 
+def coarse_pressure_gradient(rhs):
+    """Approximate the sealed MAC pressure gradient with a fixed Jacobi budget."""
+    n = rhs.shape[0]
+    size = min(n, GUIDE_GRID_SIZE)
+    if size != n:
+        # Average divergence over each coarse cell by area. Overlapping cell
+        # edges also cover grids whose size is not a multiple of the pilot size.
+        fine_edges = np.arange(n + 1) / n
+        coarse_edges = np.arange(size + 1) / size
+        overlap = np.minimum(coarse_edges[1:, None], fine_edges[None, 1:])
+        overlap -= np.maximum(coarse_edges[:-1, None], fine_edges[None, :-1])
+        average = size * np.maximum(overlap, 0)
+        rhs = average @ rhs @ average.T
+    rhs = (rhs - rhs.mean()) / size**2
+
+    # L p = div(u). Only neighbors across interior faces contribute to L.
+    degree = np.full_like(rhs, 4)
+    degree[[0, -1], :] -= 1
+    degree[:, [0, -1]] -= 1
+    pressure = np.zeros_like(rhs)
+    for _ in range(GUIDE_ITERATIONS):
+        neighbors = np.zeros_like(pressure)
+        neighbors[1:, :] += pressure[:-1, :]
+        neighbors[:-1, :] += pressure[1:, :]
+        neighbors[:, 1:] += pressure[:, :-1]
+        neighbors[:, :-1] += pressure[:, 1:]
+        pressure += (2 / 3) * ((neighbors - rhs) / degree - pressure)
+    return gradient(pressure)
+
+
+def guided_first_angle(point, normal, uniform, guide):
+    """Map a Sobol coordinate to a guided angle and return its density ratio."""
+    bins = GUIDE_ANGLE_BINS
+    midpoints = (np.arange(bins) + 0.5) / bins
+    hits, hit_normals = next_wall(np.repeat(point, bins, axis=0),
+                                 np.repeat(normal, bins, axis=0),
+                                 np.tile(midpoints, len(point)))
+    du, dv = guide
+    # Probe half a coarse cell inside the destination wall.
+    samples = hits - hit_normals / (2 * du.shape[0])
+    correction = velocity(du, dv, samples)
+    scores = np.hypot(correction[:, 0], correction[:, 1]).reshape(-1, bins)
+    mass = scores.sum(axis=1, keepdims=True)
+    guided = np.divide(scores, mass, out=np.full_like(scores, 1 / bins), where=mass > 0)
+    probabilities = GUIDE_UNIFORM_FRACTION / bins + (1 - GUIDE_UNIFORM_FRACTION) * guided
+
+    cdf = np.cumsum(probabilities, axis=1)
+    cdf[:, -1] = 1
+    selected = np.sum(uniform[:, None] >= cdf, axis=1)
+    rows = np.arange(len(point))
+    lower = np.where(selected == 0, 0, cdf[rows, selected - 1])
+    bin_mass = cdf[rows, selected] - lower
+    within = (uniform - lower) / bin_mass
+    # The angle bins have equal width, so the baseline bin mass is 1 / bins.
+    return (selected + within) / bins, 1 / (bins * bin_mass)
+
+
 def normal_volume(u, v, points, normals, draws):
     volume = np.concatenate([volume_gradient(u, v, points[i:i + 32], draws)
                              for i in range(0, len(points), 32)])
@@ -99,12 +161,15 @@ def wall_bins(points, normals, segments):
     return side * (segments + 1) + cell, along - cell
 
 
-def boundary_cache(u, v, draws, volume_draws, wall_segments=None):
+def boundary_cache(u, v, draws, volume_draws, wall_segments=None, *, guide=None):
     x0, n0 = first_wall(4 * draws[:, 0])
-    node, normal = x0, n0
-    positions = [node]
-    normals = [normal]
-    for column in range(1, draws.shape[1]):
+    angle = draws[:, 1]
+    if guide is not None:
+        angle, path_ratio = guided_first_angle(x0, n0, angle, guide)
+    node, normal = next_wall(x0, n0, angle)
+    positions = [x0, node]
+    normals = [n0, normal]
+    for column in range(2, draws.shape[1]):
         node, normal = next_wall(node, normal, draws[:, column])
         positions.append(node)
         normals.append(normal)
@@ -128,6 +193,9 @@ def boundary_cache(u, v, draws, volume_draws, wall_segments=None):
     weights[depth - 1] -= 0.5 * b2
     weights[1:] += b1
     weights[depth] -= 0.5 * b1
+    if guide is not None:
+        # The ratio belongs to the whole path, including the origin's b2 term.
+        weights *= path_ratio
     if wall_segments is None:
         return np.concatenate(positions), weights.ravel()
 
@@ -162,7 +230,8 @@ def direct_wall_gradient(points, flow, axis):
     return result / (2 * np.pi)
 
 
-def project(u, v, volume_pairs, paths, depth, rng, *, wall_volume_pairs=None, wall_segments=None):
+def project(u, v, volume_pairs, paths, depth, rng, *,
+            wall_volume_pairs=None, wall_segments=None, guided=False):
     """Estimate the continuum pressure gradient at internal MAC faces."""
     if wall_volume_pairs is None:
         wall_volume_pairs = volume_pairs
@@ -175,12 +244,14 @@ def project(u, v, volume_pairs, paths, depth, rng, *, wall_volume_pairs=None, wa
     # A MAC pressure solve has no source for an already solenoidal field.
     # The bilinear reconstruction and stochastic quadrature can otherwise add noise.
     scale = max(np.max(np.abs(u)), np.max(np.abs(v)))
-    if np.max(np.abs(divergence(u, v))) <= (8 * n * np.finfo(float).eps) * scale:
+    rhs = divergence(u, v)
+    if np.max(np.abs(rhs)) <= (8 * n * np.finfo(float).eps) * scale:
         return u, v
+    guide = coarse_pressure_gradient(rhs) if guided else None
     volume_draws = sobol(2, volume_pairs, rng)
     path_draws = sobol(depth + 1, paths, rng)
     wall_draws = sobol(2, wall_volume_pairs, rng)
-    boundary, weights = boundary_cache(u, v, path_draws, wall_draws, wall_segments)
+    boundary, weights = boundary_cache(u, v, path_draws, wall_draws, wall_segments, guide=guide)
     corrections = []
     for axis in range(2):
         # Sample just inside the domain. MAC faces on the walls already have prescribed speed.
